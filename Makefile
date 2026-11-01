@@ -766,11 +766,6 @@ app: app-payload $(ICON_CAR)
 		"$(APP_BUNDLE)/Contents/Info.plist"
 	cp "$$(swift build --package-path app -c release --show-bin-path)/NotProtonApp" \
 		"$(APP_BUNDLE)/Contents/MacOS/NotProtonApp"
-	@mkdir -p "$(APP_BUNDLE)/Contents/Frameworks"
-	ditto "$$(swift build --package-path app -c release --show-bin-path)/Sparkle.framework" \
-		"$(APP_BUNDLE)/Contents/Frameworks/Sparkle.framework"
-	install_name_tool -add_rpath @executable_path/../Frameworks \
-		"$(APP_BUNDLE)/Contents/MacOS/NotProtonApp"
 	xcrun vtool -set-build-version macos $(MIN_VER) "$$(xcrun --sdk macosx --show-sdk-version)" \
 		-replace -output "$(APP_BUNDLE)/Contents/MacOS/NotProtonApp" \
 		"$(APP_BUNDLE)/Contents/MacOS/NotProtonApp"

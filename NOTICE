@@ -19,10 +19,6 @@ under the Steamworks SDK license whenever they are used.
 It also compiles against OpenVR and Wine headers, which are BSD-3-Clause and
 LGPL-V2, respectively.
 
-The app bundle embeds Sparkle, which checks for and installs updates. Sparkle is
-MIT licensed, see
-https://github.com/sparkle-project/Sparkle/blob/2.10.0/LICENSE
-
 /fonts/ contains the font sources from Valve's Proton repo. Fonts are licensed
 under their original licenses, see the LICENSE file in each folder. The build
 files from Proton are covered by LICENSE.fonts.

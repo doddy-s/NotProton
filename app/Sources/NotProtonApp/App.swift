@@ -7,7 +7,6 @@ struct NotProtonApp: App {
     @State private var status = SystemStatus()
     @State private var prefixes = PrefixesModel()
     @State private var pane: Pane = .status
-    private let updater = AppUpdater()
 
     init() {
         AppLog.start()
@@ -32,10 +31,6 @@ struct NotProtonApp: App {
     @CommandsBuilder
     private var menus: some Commands {
         CommandGroup(replacing: .newItem) {}
-
-        CommandGroup(after: .appInfo) {
-            Button("Check for Updates…") { updater.check() }
-        }
 
         CommandGroup(after: .sidebar) {
             Button("Status") { pane = .status }
