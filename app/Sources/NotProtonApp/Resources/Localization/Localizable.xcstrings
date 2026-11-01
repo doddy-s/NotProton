@@ -11865,34 +11865,6 @@
         }
       }
     },
-    "Verify CrossOver license" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "CrossOver-Lizenz prüfen"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Vérifier la licence CrossOver"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Verifica della licenza di CrossOver"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "验证 CrossOver 许可证"
-          }
-        }
-      }
-    },
     "Verifying" : {
       "localizations" : {
         "de" : {

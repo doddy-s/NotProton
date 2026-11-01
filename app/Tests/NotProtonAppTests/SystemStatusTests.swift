@@ -322,8 +322,8 @@ struct FailureReportTests {
     }
 }
 
-// A user who activates CrossOver after a refresh, then presses the button that was turned
-// down, gets the same refusal from a verdict that is no longer true.
+// A user who activates CrossOver after a refresh, then presses the button again, gets a
+// fresh verdict instead of the refusal the refresh cached.
 @MainActor
 @Suite("License freshness")
 struct LicenseFreshnessTests {
@@ -335,8 +335,8 @@ struct LicenseFreshnessTests {
         return dir
     }
 
-    // A bundle with no tie.pub in it, which the check turns down without reading any
-    // license file, so the verdict does not depend on what this machine is activated for.
+    // A bundle with no tie.pub in it, so the verdict does not depend on what this machine
+    // is activated for.
     private func snapshot(
         install: CrossOverInstall?, license: CrossOverLicense.Status?, bridge: URL
     ) -> StatusSnapshot {
@@ -365,18 +365,18 @@ struct LicenseFreshnessTests {
         status.snapshot = snapshot(
             install: install,
             license: CrossOverLicense.Status(
-                licensed: true, detail: "CrossOver is activated.",
-                diagnostic: "valid license in nowhere"
+                licensed: false, detail: CrossOverLicense.notActivated,
+                diagnostic: "stale refusal"
             ),
             bridge: root
         )
 
         let fresh = try #require(await status.checkLicense())
 
-        #expect(!fresh.licensed, "the cached verdict was handed back instead of a new one")
+        #expect(fresh.licensed, "the cached verdict was handed back instead of a new one")
         #expect(
-            status.snapshot?.crossOverLicense[install.id]?.licensed == false,
-            "the dialog would still report the verdict the check replaced"
+            status.snapshot?.crossOverLicense[install.id]?.licensed == true,
+            "the view would still show the verdict the check replaced"
         )
     }
 
