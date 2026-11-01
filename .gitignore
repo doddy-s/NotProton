@@ -7,7 +7,6 @@ out/
 .DS_Store
 
 vendor/dobby/
-vendor/sparkle/
 
 scratch/
 .scratch/
