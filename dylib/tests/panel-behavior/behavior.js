@@ -30,6 +30,54 @@ for (const form of Object.keys(FORMS)) {
        'while one of ours still renders');
   t.ok(panel(emit, form, undefined, { tools: [] }).render({ details: details('', { strCompatToolName: '' }) }) !== null,
        'an unpinned game renders with no tool list');
+  {
+    const { render: PA } = panel(emit, form, undefined,
+                                 { tools: ['notproton-26.3', 'arc-compat=26.3.0.39832'] });
+    const shown = tool => {
+      const n = PA({ details: details('', { strCompatToolName: tool }) });
+      return n === null ? [] : sections(walk(n));
+    };
+    t.ok(shown('arc-compat').includes('Graphics') && shown('notproton-26.3').includes('Graphics'),
+         'a tool that runs our run script on a CrossOver build gets the CrossOver sections');
+    t.ok(!shown('fexmac').includes('Graphics'), 'while a tool that runs no CrossOver build does not');
+  }
+  {
+    const HIDE = JSON.stringify([
+      { k: 'NOTPROTON_FEXMAC', l: 'FEXMac', on: '1', off: '', dep: '', d: '', tl: ['fexmac*'], hc: 1 },
+    ]).replace(/"(\w+)":/g, '$1:');
+    const { render: PH, written: hwritten } = panel(emit, form, undefined,
+      { feats: HIDE, tools: ['notproton-26.3', 'fexmac-cx=26.3.0.39832'] });
+    const under = tool => {
+      const n = PH({ details: details('', { strCompatToolName: tool }) });
+      return n === null ? [] : walk(n);
+    };
+    const cx = tool => sections(under(tool)).filter(l => l === 'Graphics' || l === 'Controllers');
+    t.ok(cx('fexmac-cx').length === 0 && under('fexmac-cx').some(x => x.props && x.props.label === 'FEXMac'),
+         'a plugin can hide the CrossOver sections from the tools it names, keeping its own rows');
+    t.ok(cx('notproton-26.3').length === 2, 'and no other tool loses them');
+    hwritten.length = 0;
+    under('fexmac-cx').find(x => x.props && x.props.label === 'FEXMac').props.onChange(true);
+    t.ok(hwritten.length === 1 && hwritten[0].opts === 'NOTPROTON_FEXMAC=1 %command%',
+         'its rows still write the key our run script reads');
+  }
+
+  {
+    const APPS = JSON.stringify([
+      { k: 'NOTPROTON_FH', l: 'Forza only', on: '1', off: '', dep: '', d: '', ap: ['2483190'] },
+      { k: 'NOTPROTON_ANY', l: 'Any game', on: '1', off: '', dep: '', d: '' },
+    ]).replace(/"(\w+)":/g, '$1:');
+    const labels = (render, app) => walk(render({ details: details('', { unAppID: app }) }))
+      .filter(x => x.props && x.props.label).map(x => x.props.label);
+    const { render: PA } = panel(emit, form, undefined, { feats: APPS });
+    t.ok(labels(PA, 2483190).includes('Forza only'), 'apps: shown for its game');
+    t.ok(!labels(PA, 287700).includes('Forza only') && labels(PA, 287700).includes('Any game'),
+         'apps: hidden for any other game');
+    const { render: PS } = panel(emit, form, undefined, { feats: APPS, showAll: 1 });
+    t.ok(labels(PS, 287700).includes('Forza only'), 'apps: show all');
+    const live = { document: { documentElement: { lang: 'en' } }, MSCXShowAllPlugins: true };
+    const { render: PL } = panel(emit, form, live, { feats: APPS });
+    t.ok(labels(PL, 287700).includes('Forza only'), 'apps: show all, switched on this session');
+  }
 
   // For a tool we did not install there is no run script of ours in the launch, so the
   // panel writes what that script would have exported: the dylib on the insert list and
@@ -87,7 +135,7 @@ for (const form of Object.keys(FORMS)) {
       ty: 'choice', ch: [{ v: 'x', l: 'Ex' }] },
   ]).replace(/"(\w+)":/g, '$1:');
   {
-    const { render: PV, written: vwritten } = panel(emit, form, undefined, { feats: PVALUES });
+    const { render: PV, written: vwritten, files: vfiles } = panel(emit, form, undefined, { feats: PVALUES });
     const nodesFor = (tool, opts) =>
       walk(PV({ details: details(opts, { strCompatToolName: tool }) }));
     const labelsFor = (tool, opts) => nodesFor(tool, opts)
@@ -112,19 +160,32 @@ for (const form of Object.keys(FORMS)) {
     t.ok(nodesFor('notproton-26.3', 'NOTPROTON_HUD=1 NOTPROTON_ENV_HUD_POS=tl %command%')
            .find(x => x.props.label === 'HUD position').props.selectedOption === 'tl',
          'while under one of ours the key keeps its prefix');
+    t.ok(!labelsFor('fexmac', on).includes('Launch Executable') &&
+         labelsFor('notproton-26.3', '').includes('Launch Executable'),
+         'Launch Executable is offered only for NotProton tools, since its wrapper needs the shell the launch hook runs');
+    vfiles.push('/g/a.exe');
+    nodesFor('notproton-26.3', '').find(x => x.props.children === 'Browse...').props.onClick();
+    const picked = vwritten.at(-1).opts;
+    const other = nodesFor('fexmac', picked);
+    t.ok(JSON.stringify(other.filter(x => x.type === 'Button').map(x => x.props.children)) === '["Remove"]' &&
+         other.some(x => x.props.label === 'Executable' && x.props.description === '/g/a.exe') &&
+         !other.some(x => x.props.label === 'Start Executable From'),
+         'a pick made under one of ours still shows on another tool, with only Remove');
+    other.find(x => x.props.children === 'Remove').props.onClick();
+    t.ok(vwritten.at(-1).opts === '', 'and Remove there takes the wrapper out');
   }
 
   let r = nodes('');
-  t.ok(toggles(r).length === 7 && sections(r).length === 3, 'automatic shows seven toggles in three sections');
-  t.ok(r.filter(x => x.type === 'Dropdown').length === 2, 'two dropdowns');
+  t.ok(toggles(r).length === 9 && sections(r).length === 6, 'automatic shows nine toggles in six sections');
+  t.ok(r.filter(x => x.type === 'Dropdown').length === 3, 'three dropdowns');
   t.ok(!('label' in r.find(x => x.type === 'Dropdown').props), 'the backend dropdown carries no label column');
 
   r = nodes('CX_GRAPHICS_BACKEND=dxmt');
-  t.ok(toggles(r).filter(l => l === 'DLSS').length === 1 && sections(r).includes('MetalFX'),
-       'dxmt keeps one DLSS and keeps MetalFX');
+  t.ok(toggles(r).filter(l => l === 'DLSS').length === 1 && sections(r).includes('MetalFX') && sections(r).includes('DXMT'),
+       'dxmt keeps one DLSS and keeps MetalFX and DXMT sections');
   r = nodes('CX_GRAPHICS_BACKEND=d3dmetal');
-  t.ok(toggles(r).filter(l => l === 'DLSS').length === 1 && !sections(r).includes('MetalFX'),
-       'd3dmetal keeps one DLSS and hides MetalFX');
+  t.ok(toggles(r).filter(l => l === 'DLSS').length === 1 && !sections(r).includes('MetalFX') && !sections(r).includes('DXMT'),
+       'd3dmetal keeps one DLSS and hides MetalFX and DXMT sections');
   // Both flags are labeled DLSS, so a backend showing its own and its neighbor's
   // would put the same word on two rows.
   for (const b of ['', 'd3dmetal', 'dxmt', 'dxvk', 'wined3d']) {
@@ -152,6 +213,36 @@ for (const form of Object.keys(FORMS)) {
   nodes('CX_GRAPHICS_BACKEND=dxmt').filter(x => x.type === 'Dropdown')[1].props.onChange({ data: '2.0' });
   t.ok(last().includes('metalSpatialUpscaleFactor=2.0'), 'the upscaler writes its factor');
 
+  nodes('CX_GRAPHICS_BACKEND=dxmt').filter(x => x.type === 'Dropdown')[2].props.onChange({ data: '60' });
+  t.ok(last().includes('preferredMaxFrameRate=60'), 'the frame rate limiter writes its FPS');
+
+  nodes('CX_GRAPHICS_BACKEND=dxmt DXMT_CONFIG="d3d11.metalSpatialUpscaleFactor=2.0"').filter(x => x.type === 'Dropdown')[2].props.onChange({ data: '120' });
+  t.ok(last().includes('metalSpatialUpscaleFactor=2.0') && last().includes('preferredMaxFrameRate=120'),
+       'the frame rate limiter preserves upscale factor');
+
+  nodes('CX_GRAPHICS_BACKEND=dxmt DXMT_CONFIG="d3d11.metalSpatialUpscaleFactor=2.0;d3d11.preferredMaxFrameRate=60"').filter(x => x.type === 'Dropdown')[2].props.onChange({ data: '' });
+  t.ok(last().includes('metalSpatialUpscaleFactor=2.0') && !last().includes('preferredMaxFrameRate'),
+       'turning off frame rate limiter keeps upscale factor');
+
+  {
+    const capped = { document: { documentElement: { lang: 'en' } },
+                     MSCXDefaultsData: { rosetta: { DXMT_CONFIG: 'd3d11.preferredMaxFrameRate=60' }, fex: {} } };
+    const { render: PC, written: cw } = panel(emit, form, capped);
+    const fps = opts => walk(PC({ details: details(opts + ' %command%') }))
+      .filter(x => x.type === 'Dropdown')[2];
+    t.ok(fps('CX_GRAPHICS_BACKEND=dxmt').props.selectedOption === '60', 'a game shows the default frame rate');
+    fps('CX_GRAPHICS_BACKEND=dxmt').props.onChange({ data: '' });
+    const off = cw[cw.length - 1].opts;
+    t.ok(off.includes('preferredMaxFrameRate=0'), `turning the limit off writes 0 over the default (${off})`);
+    t.ok(fps(off.replace(/ ?%command%$/, '')).props.selectedOption === '', 'and reads back as off');
+    fps('CX_GRAPHICS_BACKEND=dxmt DXMT_CONFIG="d3d11.preferredMaxFrameRate=0"').props.onChange({ data: '60' });
+    t.ok(!cw[cw.length - 1].opts.includes('DXMT_CONFIG'), 'picking the default again drops the clause');
+  }
+
+  const fpsOptions = nodes('CX_GRAPHICS_BACKEND=dxmt').filter(x => x.type === 'Dropdown')[2]
+    .props.rgOptions.map(o => o.data);
+  t.ok(fpsOptions.join(',') === ',30,40,60,120,144', `the fps options are available (${fpsOptions.join(',')})`);
+
   // The section names the factor, so a label promising a resolution to go and set in
   // the game is the wording this replaced.
   const upscaler = nodes('CX_GRAPHICS_BACKEND=dxmt').find(x => x.type === 'Section' &&
@@ -173,13 +264,52 @@ for (const form of Object.keys(FORMS)) {
   const root = P({ details: details('') });
   t.ok(root.props.className === 'MSCXPanel', 'the panel root carries its own class');
   const classes = nodes('').filter(x => x.type === 'Toggle').map(x => x.props.className);
-  t.ok(classes.length === 7 && classes.every(c => c === 'MSCXRow'), 'every checkbox carries the row class');
-  const raw = o => nodes(o).find(x => x.props.label === 'Let games read controllers directly (May break Steam Input. Not recommended)');
+  t.ok(classes.length === 9 && classes.every(c => c === 'MSCXRow'), 'every checkbox carries the row class');
+  const raw = o => nodes(o).find(x => x.props.label === 'Let Games Read Controllers Directly (May break Steam Input. Not recommended)');
   t.ok(sections(nodes('')).includes('Controllers') && raw('').props.checked === false,
        'controller hiding is on unless the game says otherwise');
   written.length = 0;
   nodes('').find(x => x.props.label === 'Disable hidraw').props.onChange(true);
   t.ok(last().trim() === 'NOTPROTON_DISABLE_HIDRAW=1 %command%', `hidraw (${last()})`);
+  const dpi = o => nodes(o).find(x => x.props.label === "Don't Scale Windows DPI (Fixes games that only offer low resolutions when High Resolution is on)");
+  t.ok(dpi('').props.checked === false && dpi('NOTPROTON_RETINA_DPI=0').props.checked === true, 'the DPI row reads the opt-out');
+  written.length = 0;
+  dpi('').props.onChange(true);
+  t.ok(last().trim() === 'NOTPROTON_RETINA_DPI=0 %command%', `the DPI row writes the opt-out (${last()})`);
+  written.length = 0;
+  dpi('NOTPROTON_RETINA_DPI=0 WINEMSYNC=1').props.onChange(false);
+  t.ok(last().trim() === 'WINEMSYNC=1 %command%', `turning the DPI row off removes it (${last()})`);
+  const gm = o => nodes(o).find(x => x.props.label === 'Disable macOS Game Mode');
+  const order = sections(nodes(''));
+  t.ok(order.indexOf('Miscellaneous') > order.indexOf('Controllers') && order.indexOf('Miscellaneous') === order.indexOf('Launch') - 1,
+       `Miscellaneous is the last section before Launch (${order})`);
+  {
+    const { render: PF } = panel(emit, form, undefined, { fexTools: ['notproton-fex'] });
+    const fo = sections(walk(PF({ details: details('', { strCompatToolName: 'notproton-fex' }) })));
+    t.ok(fo.indexOf('FEX') > fo.indexOf('Controllers') && fo.indexOf('Miscellaneous') === fo.indexOf('FEX') + 1 &&
+         fo.indexOf('Miscellaneous') === fo.indexOf('Launch') - 1, `under FEX it comes after the FEX section (${fo})`);
+  }
+  t.ok(gm('').props.checked === false && gm('NOTPROTON_GAME_MODE=0').props.checked === true, 'the Game Mode row reads the opt-out');
+  written.length = 0;
+  gm('').props.onChange(true);
+  t.ok(last().trim() === 'NOTPROTON_GAME_MODE=0 %command%', `the Game Mode row writes the opt-out (${last()})`);
+  written.length = 0;
+  gm('NOTPROTON_GAME_MODE=0 WINEMSYNC=1').props.onChange(false);
+  t.ok(last().trim() === 'WINEMSYNC=1 %command%', `turning the Game Mode row off removes it (${last()})`);
+  {
+    const ext = (o, id) => walk(P({ details: details(o + ' %command%', { unAppID: id }) }))
+      .find(x => x.props && x.props.label === 'Assign External Drives a Drive Letter (Some game launchers will not install to a drive that does not have a drive letter)');
+    t.ok(!ext('', 287700), 'a Steam game has no external drive row');
+    t.ok(ext('', 3420702832) && ext('', 3420702832).props.checked === true,
+         'a non-Steam game has the row, on by default');
+    t.ok(ext('NOTPROTON_EXTERNAL_DRIVES=0', 3420702832).props.checked === false, 'the row reads the opt-out');
+    written.length = 0;
+    ext('', 3420702832).props.onChange(false);
+    t.ok(last().trim() === 'NOTPROTON_EXTERNAL_DRIVES=0 %command%', `turning it off writes the opt-out (${last()})`);
+    written.length = 0;
+    ext('NOTPROTON_EXTERNAL_DRIVES=0 WINEMSYNC=1', 3420702832).props.onChange(true);
+    t.ok(last().trim() === 'WINEMSYNC=1 %command%', `turning it back on removes it (${last()})`);
+  }
   written.length = 0;
   raw('').props.onChange(true);
   t.ok(last().trim() === 'NOTPROTON_RAW_CONTROLLERS=1 %command%', `the controller row writes its flag (${last()})`);
@@ -349,7 +479,7 @@ for (const form of Object.keys(FORMS)) {
        'a parent at its off value does not count as on');
   t.ok(alpha('') && alpha('').props.disabled === true,
        'a plugin whose assets are missing renders disabled');
-  t.ok(alpha('').props.label.endsWith('(not installed)'),
+  t.ok(alpha('').props.label.endsWith('(Not Installed)'),
        'it says why it cannot be used');
   t.ok(alpha('NOTPROTON_ALPHA=1 %command%').props.checked === false,
        'a stale launch option does not show it as on');

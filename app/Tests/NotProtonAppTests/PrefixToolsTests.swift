@@ -149,7 +149,8 @@ struct PrefixToolsTests {
 
     @Test("Every tool is offered under the name the loader resolves")
     func toolNamesAreBare() {
-        #expect(WineTool.allCases.map(\.rawValue) == ["winecfg", "regedit", "taskmgr"])
+        #expect(WineTool.allCases.map(\.rawValue) == ["winecfg", "regedit", "taskmgr", "joycpl"])
+        #expect(WineTool.joycpl.arguments(runner: URL(filePath: "/cx")) == ["/cx/lib/wine/x86_64-windows/control.exe", "joy.cpl"])
         for tool in WineTool.allCases {
             #expect(!tool.rawValue.contains("/"), "\(tool) would not resolve as a builtin")
             #expect(!tool.rawValue.hasSuffix(".exe"))
@@ -374,7 +375,7 @@ struct PrefixToolsTests {
 
         #expect(helper.upperBound == gate.lowerBound)
         #expect(gate.upperBound < alert.lowerBound)
-        #expect(source.ranges(of: "osascript").count == 3)
+        #expect(source.ranges(of: "osascript").count == 6)
         let rebuild = try #require(source.range(of: "rebuild_prefix() {"))
         let prompt = try #require(source.range(of: "choice=$(osascript"))
         #expect(source[rebuild.upperBound..<prompt.lowerBound].contains(#"[ "$verb" != run ] || { [ -n "$3" ] && return 0; exit 1; }"#))
@@ -495,6 +496,38 @@ struct PrefixToolsTests {
         #expect(!FileManager.default.fileExists(atPath: support.appending(path: RebuildPrefixCommand.executableRecord).path))
     }
 
+    @Test("A moved app replaces a stale record, and a working record is kept")
+    func staleExecutableRecordIsRefreshed() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appending(path: "np-helper-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: dir) }
+        let support = dir.appending(path: "support")
+        let record = support.appending(path: RebuildPrefixCommand.executableRecord)
+        let other = dir.appending(path: "Other/NotProton.app/Contents/MacOS/NotProtonApp")
+        let here = dir.appending(path: "Here/NotProton.app/Contents/MacOS/NotProtonApp")
+        for exe in [other, here] {
+            try fm.createDirectory(at: exe.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: exe)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exe.path(percentEncoded: false))
+        }
+        try fm.createDirectory(at: support, withIntermediateDirectories: true)
+
+        RebuildPrefixCommand.refreshExecutableRecord(here, in: support)
+        #expect(!fm.fileExists(atPath: record.path(percentEncoded: false)), "not installed")
+
+        try Data("1.2.6".utf8).write(to: support.appending(path: "dylib.version"))
+        RebuildPrefixCommand.refreshExecutableRecord(here, in: support)
+        #expect(try String(contentsOf: record, encoding: .utf8) == here.path(percentEncoded: false))
+
+        try Data(other.path(percentEncoded: false).utf8).write(to: record)
+        RebuildPrefixCommand.refreshExecutableRecord(here, in: support)
+        #expect(try String(contentsOf: record, encoding: .utf8) == other.path(percentEncoded: false), "still runs")
+
+        try Data(dir.appending(path: "Gone/NotProton.app/Contents/MacOS/NotProtonApp").path(percentEncoded: false).utf8).write(to: record)
+        RebuildPrefixCommand.refreshExecutableRecord(here, in: support)
+        #expect(try String(contentsOf: record, encoding: .utf8) == here.path(percentEncoded: false), "moved")
+    }
+
     @Test("A queued installation lock times out without disturbing its holder")
     func rebuildLockWaitIsBounded() throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: "np-wait-\(UUID().uuidString)")
@@ -574,9 +607,9 @@ struct PrefixToolsTests {
         return (dir, try fakeRunner(in: dir, home: home), try usedPrefix(in: dir, home: home))
     }
 
-    private func usedPrefix(in dir: URL, home: URL) throws -> WinePrefix {
+    private func usedPrefix(in dir: URL, home: URL, appID: String = "1574480") throws -> WinePrefix {
         let library = SteamLibrary(root: dir)
-        let pfx = library.compatdata.appending(path: "1574480/pfx")
+        let pfx = library.compatdata.appending(path: "\(appID)/pfx")
         let fm = FileManager.default
         for path in ["drive_c/windows/system32", "drive_c/users/crossover/AppData/Roaming/game",
                      "drive_c/Program Files/redist"] {
@@ -591,7 +624,7 @@ struct PrefixToolsTests {
         try Data("stale system".utf8).write(to: pfx.appending(path: "system.reg"))
         try fm.createSymbolicLink(
             at: pfx.appending(path: "drive_c/users/crossover/Documents"), withDestinationURL: home)
-        try Data("0".utf8).write(to: library.compatdata.appending(path: "1574480/notproton-msync"))
+        try Data("0".utf8).write(to: library.compatdata.appending(path: "\(appID)/notproton-msync"))
         return try #require(PrefixStore.all(libraries: [library]).first)
     }
 
@@ -983,6 +1016,137 @@ struct PrefixToolsTests {
         // A name the template does make is the template's, arch and all.
         #expect(!fm.fileExists(
             atPath: driveC.appending(path: "Program Files/redist/thing.dll").path(percentEncoded: false)))
+    }
+
+    @Test("A shortcut's rebuild keeps the programs installed into it")
+    func shortcutRebuildKeepsInstalledPrograms() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appending(path: "np-shortcut-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: dir) }
+        let home = dir.appending(path: "home")
+        try fm.createDirectory(at: home, withIntermediateDirectories: true)
+        let prefix = try usedPrefix(in: dir, home: home, appID: "3123456789")
+        #expect(prefix.isShortcut)
+        let driveC = prefix.pfx.appending(path: "drive_c")
+        for (path, body) in [("Program Files/HoYoPlay/launcher.exe", "launcher"),
+                             ("Program Files (x86)/Old Game/game.exe", "game"),
+                             ("ProgramData/HoYoPlay/state.json", "state"),
+                             ("Program Files/common files/wine.dll", "stale"),
+                             ("Program Files/common files/HoYoverse/sdk.dll", "sdk"),
+                             ("ProgramData/Microsoft/Windows/Start Menu/Programs/HoYoPlay/HoYoPlay.lnk", "lnk"),
+                             ("Games/hoyoverse/game.exe", "root")] {
+            let file = driveC.appending(path: path)
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(body.utf8).write(to: file)
+        }
+        let runner = try fakeRunner(
+            in: dir, home: home,
+            extra: """
+                mkdir -p "$WINEPREFIX/drive_c/Program Files/Common Files" \\
+                  "$WINEPREFIX/drive_c/ProgramData/Microsoft/Windows/Start Menu/Programs"
+                printf fresh > "$WINEPREFIX/drive_c/Program Files/Common Files/wine.dll"
+                """)
+
+        try PrefixTools.recreate(prefix, runner: runner)
+
+        func text(_ path: String) -> String? {
+            try? String(contentsOf: driveC.appending(path: path), encoding: .utf8)
+        }
+        #expect(text("Program Files/HoYoPlay/launcher.exe") == "launcher")
+        #expect(text("Program Files (x86)/Old Game/game.exe") == "game")
+        #expect(text("ProgramData/HoYoPlay/state.json") == "state")
+        #expect(text("Program Files/redist/thing.dll") == "installed")
+        #expect(text("Program Files/Common Files/wine.dll") == "fresh")
+        #expect(text("Program Files/Common Files/HoYoverse/sdk.dll") == "sdk")
+        #expect(text("ProgramData/Microsoft/Windows/Start Menu/Programs/HoYoPlay/HoYoPlay.lnk") == "lnk")
+        #expect(text("Games/hoyoverse/game.exe") == "root")
+        #expect(text("windows/system32/ntdll.dll") == "fresh")
+    }
+
+    @Test("A shortcut's rebuild keeps the machine keys of software the fresh prefix lacks")
+    func shortcutRebuildKeepsVendorKeys() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appending(path: "np-shortcut-reg-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: dir) }
+        let home = dir.appending(path: "home")
+        try fm.createDirectory(at: home, withIntermediateDirectories: true)
+        let freshReg = #"""
+            WINE REGISTRY Version 2
+            ;; All keys relative to \\\\Machine
+
+            #arch=win64
+
+            [Software\\Classes\\CLSID] 1
+            #time=1
+
+            [Software\\Microsoft\\Windows] 1
+            "Fresh"="1"
+
+            [Software\\Wow6432Node\\Microsoft] 1
+
+            """#
+        let oldReg = #"""
+            WINE REGISTRY Version 2
+            ;; All keys relative to \\\\Machine
+
+            #arch=win64
+
+            [Software\\Classes\\CLSID\\{1}] 2
+            @="old class"
+
+            [Software\\HoYoverse\\HoYoPlay] 2
+            #time=2
+            "InstallPath"="C:\\Program Files\\HoYoPlay"
+            "Blob"=hex:01,02,\
+              03,04
+
+            [Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\HoYoPlay] 2
+            "DisplayName"="HoYoPlay"
+
+            [Software\\Wow6432Node\\miHoYo\\Game] 2
+            "Lang"="en"
+
+            [System\\CurrentControlSet\\Services\\Old] 2
+            "Start"=dword:00000002
+
+            """#
+        let prefix = try usedPrefix(in: dir, home: home, appID: "3123456789")
+        try Data(oldReg.utf8).write(to: prefix.pfx.appending(path: "system.reg"))
+        let template = dir.appending(path: "fresh.reg")
+        try Data(freshReg.utf8).write(to: template)
+        let runner = try fakeRunner(
+            in: dir, home: home,
+            extra: "cp '\(template.path(percentEncoded: false))' \"$WINEPREFIX/system.reg\"")
+
+        try PrefixTools.recreate(prefix, runner: runner)
+
+        let reg = try String(contentsOf: prefix.pfx.appending(path: "system.reg"), encoding: .utf8)
+        #expect(reg.hasPrefix(freshReg))
+        #expect(reg.contains(#"[Software\\HoYoverse\\HoYoPlay] 2"#))
+        #expect(reg.contains("\"Blob\"=hex:01,02,\\\n  03,04"))
+        #expect(reg.contains(#"[Software\\Wow6432Node\\miHoYo\\Game] 2"#))
+        #expect(!reg.contains("old class"))
+        #expect(!reg.contains("Uninstall"))
+        #expect(!reg.contains("CurrentControlSet"))
+    }
+
+    @Test("A Steam game's rebuild keeps neither installed programs nor machine keys")
+    func steamRebuildDropsInstalledPrograms() throws {
+        let (dir, runner, prefix) = try usedPrefixAndRunner()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        #expect(!prefix.isShortcut)
+        let file = prefix.pfx.appending(path: "drive_c/Program Files/HoYoPlay/launcher.exe")
+        try FileManager.default.createDirectory(
+            at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("launcher".utf8).write(to: file)
+        try Data("[Software\\\\HoYoverse] 2\n".utf8)
+            .write(to: prefix.pfx.appending(path: "system.reg"))
+
+        try PrefixTools.recreate(prefix, runner: runner)
+
+        #expect(!FileManager.default.fileExists(atPath: file.path(percentEncoded: false)))
+        #expect(try String(contentsOf: prefix.pfx.appending(path: "system.reg"), encoding: .utf8)
+            == "fresh system")
     }
 
     // Emptying the prefix first meant a wineboot that failed left the game with nothing at
