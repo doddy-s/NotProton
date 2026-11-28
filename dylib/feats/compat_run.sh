@@ -30,10 +30,11 @@ find_client_root() {
 read_app_meta() {
   appinfo_tool="$np_support/appinfo"
   appinfo_vdf="$client_root/appcache/appinfo.vdf"
+  [ -f "$appinfo_vdf" ] || appinfo_vdf="$client_root/appcache/appinfo"
   meta_name=""
   meta_icon=""
   meta_clienticon=""
-  if [ -x "$appinfo_tool" ] && [ -f "$appinfo_vdf" ]; then
+  if [ -x "$appinfo_tool" ] && [ -e "$appinfo_vdf" ]; then
     meta=$("$appinfo_tool" "$appinfo_vdf" "$app_id" 2>> "$log") || meta=""
     meta_name=$(printf '%s\n' "$meta" | sed -n 's/^name=//p')
     meta_icon=$(printf '%s\n' "$meta" | sed -n 's/^icon=//p')
@@ -83,7 +84,7 @@ resolve_icon() {
   fi
   # Capsule art (horrible) fallback if no icon at all exists...
   if [ -z "$art" ]; then
-    for name in library_600x900.jpg header.jpg; do
+    for name in library_600x900.jpg library_capsule.jpg library_header.jpg header.jpg; do
       found=$(find "$art_dir" -name "$name" 2>/dev/null | head -1)
       [ -n "$found" ] && { art="$found"; break; }
     done
@@ -97,7 +98,7 @@ resolve_icon() {
   fi
   icon_source=""
   if [ -n "$art" ]; then
-    icon_source="$art $(stat -f %m "$art" 2>/dev/null || echo 0)"
+    icon_source="margin $art $(stat -f %m "$art" 2>/dev/null || echo 0)"
   fi
   icon_cache="$icon_root/game.icns"
   icon_status=1
@@ -114,10 +115,74 @@ resolve_icon() {
       # guard on every launch, so drop it to force a clean fetch next time.
       rm -f "$ico"
       echo "discarded unreadable client icon $meta_clienticon" >> "$log" 2>&1 || true
+      clienticon=$meta_clienticon
+      meta_clienticon=""
+      resolve_icon
+      icon_status=$?
+      meta_clienticon=$clienticon
     fi
   fi
   set -e
   return $icon_status
+}
+
+lsregister="/System/Library/Frameworks/CoreServices.framework/Versions/A"
+lsregister="$lsregister/Frameworks/LaunchServices.framework/Support/lsregister"
+plistbuddy=/usr/libexec/PlistBuddy
+lsappinfo=/usr/bin/lsappinfo
+osascript=/usr/bin/osascript
+games_arg="  <key>LSApplicationCategoryType</key><string>public.app-category.games</string>"
+# display name, bundle ID, executable, extra keys
+bundle_plist() {
+  cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>$game_name_xml</string>
+  <key>CFBundleDisplayName</key><string>$1</string>
+  <key>CFBundleIdentifier</key><string>$2</string>
+  <key>CFBundleExecutable</key><string>$3</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>NSMicrophoneUsageDescription</key><string>This game would like to access your microphone.</string>
+  <key>NSCameraUsageDescription</key><string>This game would like to access your camera.</string>
+  <key>NSLocalNetworkUsageDescription</key><string>This game would like to access devices on your local network.</string>
+$4
+$icon_arg
+</dict>
+</plist>
+PLIST
+}
+np_game_names() {
+  # shellcheck disable=SC1003 # the pair deletes a literal backslash, not a quote
+  bundle_name=$(printf '%s' "$game_name" | tr -d '/:"`$\\')
+  bundle_name=${bundle_name#"${bundle_name%%[!.]*}"}
+  [ -n "$bundle_name" ] || bundle_name="Steam Game"
+  game_name_xml=$(printf '%s' "$game_name" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')
+}
+np_game_running() {
+  [ -n "$("$lsappinfo" find bundleid="com.notproton.launcher.$1" 2>/dev/null)" ]
+}
+np_game_mode() {
+  # shellcheck disable=SC2016 # $ is JavaScript here
+  "$osascript" -l JavaScript -e 'ObjC.import("Foundation");function run(a){if(!$.NSURL.fileURLWithPath(a[0]).setResourceValueForKeyError(a[1]==="off","_NSURLApplicationPrefersGameModeDisabledKey",$()))throw "not set"}' "$1" "$2"
+}
+np_game_mode_by_key() {
+  np_macos=$(sw_vers -productVersion 2>/dev/null | cut -d. -f1)
+  [ "${np_macos:-0}" -ge 26 ] 2>/dev/null
+}
+np_handoff() {
+  # shellcheck disable=SC2016 # $1 is for the launcher
+  printf 'case "$1" in\n  ""|-psn_*) exec /usr/bin/open "%s" ;;\nesac\n' "$1"
+}
+np_tile() {
+  mkdir -p "$1/MacOS" &&
+    bundle_plist "$game_name_xml" "com.notproton.game.$2" launcher "$games_arg" > "$1/Info.plist" &&
+    printf '#!/bin/sh\nexec /usr/bin/open "%s"\n' "$3" > "$1/MacOS/launcher" &&
+    chmod +x "$1/MacOS/launcher"
 }
 
 case "$verb" in
@@ -133,6 +198,131 @@ case "$verb" in
     target=""
     read_app_meta
     resolve_icon && "$iconmaker" --shortcuts "$app_id" "$icon_cache" "$2/steam.icns" >> "$log" 2>&1 || true
+    exit 0
+    ;;
+  shortcut-fix)
+    app_id="$1"
+    game_id="$2"
+    case "$app_id" in ''|*[!0-9]*) exit 1 ;; esac
+    [ "${#app_id}" -le 10 ] && [ "$app_id" -gt 2147483647 ] && [ "$app_id" -le 4294967295 ] || exit 1
+    case "$game_id" in ''|*[!0-9]*) exit 1 ;; esac
+    [ "${#game_id}" -le 20 ] || exit 1
+    case "$3" in /*) ;; *) exit 1 ;; esac
+    icon_root="$np_support/shortcut-icons/$app_id"
+    mkdir -p "$icon_root"
+    log="$icon_root/icon.log"
+    : > "$log"
+    stock=$(printf '#!/bin/bash\n# autogenerated file - do not edit\n\nopen steam://run/%s\n\n.' "$((app_id - 4294967296))")
+    for b in "$HOME/Applications"/*.app "$HOME/Desktop"/*.app; do
+      run="$b/Contents/MacOS/run.sh"
+      icon="$b/Contents/Resources/shortcut.icns"
+      icon_new="$b/Contents/Resources/shortcut.notproton.icns"
+      [ ! -L "$b" ] && [ -f "$run" ] && [ ! -L "$run" ] || continue
+      [ "$(cat "$run"; printf .)" = "$stock" ] || continue
+      if [ -f "$icon" ] && [ ! -L "$icon" ] && [ "$(od -An -c -N2 "$icon" | tr -d ' ')" = MZ ]; then
+        if "$iconmaker" "$icon" "$icon_new" >> "$log" 2>&1 || cp "$3/steam.icns" "$icon_new" 2>> "$log"; then
+          mv -f "$icon_new" "$icon"
+        else
+          rm -f "$icon_new"
+        fi
+      fi
+      printf '#!/bin/bash\n# autogenerated file - do not edit\n\nopen steam://rungameid/%s\n\n' "$game_id" > "$run.notproton" &&
+        chmod 755 "$run.notproton" && mv -f "$run.notproton" "$run" && touch "$b" &&
+        echo "shortcut $b opens steam://rungameid/$game_id" >> "$log" 2>&1 || true
+    done
+    exit 0
+    ;;
+  game-tile)
+    app_id="$1"
+    case "$app_id" in ''|0|*[!0-9]*) exit 1 ;; esac
+    case "$2" in ''|0|*[!0-9]*) exit 1 ;; esac
+    case "$3" in /*) ;; *) exit 1 ;; esac
+    loader_root="$3"
+    [ -d "$loader_root" ] || exit 1
+    exec 7>> "$loader_root/.lock"
+    /usr/bin/lockf -s -t 0 7 || exit 0
+    ! np_game_running "$app_id" || exit 0
+    steam_url="steam://rungameid/$2"
+    runner_app=""
+    for b in "$loader_root"/runner/lib/wine/*-unix/wine.app; do
+      if [ "$("$plistbuddy" -c 'Print :CFBundleIdentifier' "$b/Contents/Info.plist" 2>/dev/null)" = "com.notproton.launcher.$app_id" ]; then
+        runner_app=$b
+      fi
+    done
+    if [ -n "$runner_app" ]; then
+      info="$runner_app/Contents/Info.plist"
+      if np_game_mode_by_key; then
+        changed=""
+        if "$plistbuddy" -c 'Print :LSApplicationCategoryType' "$info" > /dev/null 2>&1; then
+          "$plistbuddy" -c 'Delete :LSApplicationCategoryType' "$info" && changed=1
+        fi
+        if [ "$("$plistbuddy" -c 'Print :LSSupportsGameMode' "$info" 2>/dev/null)" != true ]; then
+          { "$plistbuddy" -c 'Add :LSSupportsGameMode bool true' "$info" 2> /dev/null ||
+            "$plistbuddy" -c 'Set :LSSupportsGameMode true' "$info"; } && changed=1
+        fi
+        [ -z "$changed" ] || "$lsregister" -f "$runner_app" || true
+      fi
+      game_name=$("$plistbuddy" -c 'Print :CFBundleName' "$info" 2> /dev/null) || game_name=""
+      np_game_names
+      tile="$loader_root/$bundle_name.app"
+      if [ "$("$plistbuddy" -c 'Print :CFBundleIdentifier' "$tile/Contents/Info.plist" 2>/dev/null)" != "com.notproton.game.$app_id" ] ||
+         [ "$("$plistbuddy" -c 'Print :LSApplicationCategoryType' "$tile/Contents/Info.plist" 2>/dev/null)" != public.app-category.games ] ||
+         [ ! -x "$tile/Contents/MacOS/launcher" ]; then
+        stage=$(mktemp -d "$loader_root/.build.XXXXXX")
+        mkdir -p "$stage/Tile.app/Contents/Resources"
+        icon_arg=""
+        if cp "$runner_app/Contents/Resources/game.icns" "$stage/Tile.app/Contents/Resources/game.icns" 2> /dev/null; then
+          icon_arg="  <key>CFBundleIconFile</key><string>game</string>"
+        fi
+        if np_tile "$stage/Tile.app/Contents" "$app_id" "$steam_url" && rm -rf "$tile" && mv "$stage/Tile.app" "$tile"; then
+          "$lsregister" -f "$tile" || true
+        fi
+        rm -rf "$stage"
+      fi
+      for b in "$loader_root"/*.app "$loader_root"/.[!.]*.app; do
+        if [ "$b" != "$tile" ] && { [ -e "$b" ] || [ -L "$b" ]; }; then rm -rf "$b"; fi
+      done
+    else
+      for b in "$loader_root"/*.app; do
+        info="$b/Contents/Info.plist"
+        script="$b/Contents/MacOS/launcher"
+        if [ "$("$plistbuddy" -c 'Print :CFBundleIdentifier' "$info" 2>/dev/null)" != "com.notproton.launcher.$app_id" ] ||
+           [ "$("$plistbuddy" -c 'Print :CFBundleExecutable' "$info" 2>/dev/null)" != launcher ]; then
+          continue
+        fi
+        changed=""
+        if [ "$(head -n 1 "$script" 2> /dev/null)" = "#!/bin/sh" ] && ! grep -q 'steam://rungameid/' "$script"; then
+          { echo '#!/bin/sh'; np_handoff "$steam_url"; sed 1d "$script"; } > "$script.new" &&
+            chmod 755 "$script.new" && mv -f "$script.new" "$script" && changed=1
+        fi
+        if ! "$plistbuddy" -c 'Print :LSApplicationCategoryType' "$info" > /dev/null 2>&1; then
+          "$plistbuddy" -c 'Add :LSApplicationCategoryType string public.app-category.games' "$info" && changed=1
+        fi
+        [ -z "$changed" ] || "$lsregister" -f "$b" || true
+      done
+    fi
+    exit 0
+    ;;
+  game-untile)
+    app_id="$1"
+    case "$app_id" in ''|0|*[!0-9]*) exit 1 ;; esac
+    case "$2" in /*) ;; *) exit 1 ;; esac
+    loader_root="$2"
+    [ -d "$loader_root" ] || exit 1
+    np_game_mode_by_key || exit 0
+    exec 7>> "$loader_root/.lock"
+    /usr/bin/lockf -s -t 0 7 || exit 0
+    ! np_game_running "$app_id" || exit 0
+    for b in "$loader_root"/runner/lib/wine/*-unix/wine.app "$loader_root"/*.app "$loader_root"/.[!.]*.app; do
+      info="$b/Contents/Info.plist"
+      case "$("$plistbuddy" -c 'Print :CFBundleIdentifier' "$info" 2>/dev/null)" in
+        "com.notproton.launcher.$app_id"|"com.notproton.game.$app_id") ;;
+        *) continue ;;
+      esac
+      if "$plistbuddy" -c 'Print :LSApplicationCategoryType' "$info" > /dev/null 2>&1; then
+        "$plistbuddy" -c 'Delete :LSApplicationCategoryType' "$info" && { "$lsregister" -f "$b" || true; }
+      fi
+    done
     exit 0
     ;;
 esac
@@ -213,6 +403,7 @@ NP_CONF_NAMES
     return eq ? trim(substr(s, 1, eq - 1)) : s
   }
   function toolok(s) { sub(/\*$/, "", s); return s ~ /^[A-Za-z0-9._-]+$/ }
+  function appok(s) { return s ~ /^[1-9][0-9]*$/ && length(s) <= 10 && s + 0 <= 4294967295 }
   function envok(s,   eq) {
     eq = index(s, "=")
     return eq > 1 && substr(s, 1, eq - 1) ~ /^[A-Z_][A-Z0-9_]*$/
@@ -237,7 +428,10 @@ NP_CONF_NAMES
       if (names[i] == "env" && !envok(vals[i])) { detail = "env"; return "bad-value" }
       if (names[i] == "choice" && choiceval(vals[i]) == "") { detail = "choice"; return "bad-value" }
       if (names[i] == "tools" && !toolok(vals[i])) { detail = "tools"; return "bad-value" }
+      if (names[i] == "apps" && !appok(vals[i])) { detail = "apps"; return "bad-value" }
+      if (names[i] == "hide_crossover" && vals[i] != "1") { detail = "hide_crossover"; return "bad-value" }
     }
+    if (("hide_crossover" in cnt) && !("tools" in cnt)) { detail = "tools"; return "missing-required" }
     if (("depends" in cnt) && !idok(first["depends"])) { detail = "depends"; return "bad-value" }
     if (("section" in cnt) && first["section"] != "dev") { detail = "section"; return "bad-value" }
     if (!("type" in cnt)) return ""
@@ -292,8 +486,8 @@ NP_CONF_NAMES
   BEGIN {
     nkv = 0; records = 0; id = ""; code = ""; detail = ""
     if (kind == "plugin") {
-      split("label description description_on section on off depends requires inject env overrides stage tools type choice min max step default suffix", f, " ")
-      split("1 1 16 1 1 1 1 4 1 16 1 1 8 1 16 1 1 1 1 1", m, " ")
+      split("label description description_on section on off depends requires inject env overrides stage tools type choice min max step default suffix hide_crossover apps", f, " ")
+      split("1 1 16 1 1 1 1 4 1 16 1 1 8 1 16 1 1 1 1 1 1 16", m, " ")
       split("label", req, " "); nreq = 1
     } else {
       split("label variant src dst build remove", f, " ")
@@ -345,16 +539,16 @@ NP_CONF_NAMES
 # The normalised table is built once per directory and read with these, so nothing below
 # parses a descriptor itself.
 np_conf_value() {
-  printf '%s\n' "$1" | awk -F'\t' -v i="$2" -v f="$3" '$1 == i && $2 == f { print $3; exit }'
+  printf '%s\n' "$1" | awk -F'\t' -v i="$2" -v f="$3" '$1 "" == i "" && $2 == f { print $3; exit }'
 }
 np_conf_values() {
-  printf '%s\n' "$1" | awk -F'\t' -v i="$2" -v f="$3" '$1 == i && $2 == f { print $3 }'
+  printf '%s\n' "$1" | awk -F'\t' -v i="$2" -v f="$3" '$1 "" == i "" && $2 == f { print $3 }'
 }
 np_conf_ids() {
   printf '%s\n' "$1" | awk -F'\t' '$1 != "!" && $1 !~ /^== / && !seen[$1]++ { print $1 }'
 }
 np_conf_has() {
-  printf '%s\n' "$1" | awk -F'\t' -v i="$2" '$1 == i { found = 1 } END { exit !found }'
+  printf '%s\n' "$1" | awk -F'\t' -v i="$2" '$1 "" == i "" { found = 1 } END { exit !found }'
 }
 # A path a descriptor names: absolute, or under $HOME however it is written, as
 # resolve_home_path in webpatch.c reads it.
@@ -627,7 +821,7 @@ np_variant_sign() {
 # lands nothing is refused, which is what catches a tree meant for the other machine.
 np_variant_overlay() {
   np_v_root="$1"
-  : > "$np_v_root/.np-laid" || return 1
+  true > "$np_v_root/.np-laid" || return 1
   for np_v_name in $2; do
     np_variant_read "$np_v_name" || return 1
     np_v_nd=$(np_variant_norm "$np_v_dst")
@@ -800,10 +994,11 @@ np_variant_build() (
     exit 1
   fi
   np_variant_say "building ${np_v_target##*/} from $np_v_names"
-  if ! { cp -c -R "$np_v_base" "$np_v_new" 2>/dev/null || cp -R "$np_v_base" "$np_v_new"; } \
+  if ! { cp -c -R "$np_v_base" "$np_v_new" 2>/dev/null \
+         || { rm -rf "$np_v_new" && cp -R "$np_v_base" "$np_v_new"; }; } \
      || ! np_variant_overlay "$np_v_new" "$np_v_names" \
      || ! printf '%s\n' "$np_v_want" > "$np_v_new/CrossOver/.notproton-variant" \
-     || ! : > "$np_v_new/.notproton-used"; then
+     || ! true > "$np_v_new/.notproton-used"; then
     rm -rf "$np_v_new"
     np_variant_say "could not build ${np_v_target##*/}"
     exit 1
@@ -831,7 +1026,7 @@ np_variant_last_good() {
     np_v_lg=${np_v_lg%/.notproton-used}
     [ -d "$np_v_lg/CrossOver/lib/wine" ] || continue
     [ "$(grep '^base ' "$np_v_lg/CrossOver/.notproton-variant" 2>/dev/null || true)" = "$np_v_base_now" ] || continue
-    : > "$np_v_lg/.notproton-used" 2>/dev/null || continue
+    true > "$np_v_lg/.notproton-used" 2>/dev/null || continue
     printf '%s' "$np_v_lg"
     break
   done
@@ -908,7 +1103,7 @@ np_variant_resolve() {
       np_variant_layout=$(np_variant_layout_of < "$np_variant_root/CrossOver/.notproton-variant")
     fi
   fi
-  : > "$np_variant_root/.notproton-used" 2>/dev/null || true
+  true > "$np_variant_root/.notproton-used" 2>/dev/null || true
   np_variant_gc "$np_v_stem" "$np_variant_root"
   np_variant_root="$np_variant_root/CrossOver"
   return 0
@@ -1019,11 +1214,46 @@ if [ "$verb" = waitforexitandrun ] && [ -f "$np_defaults_file" ] && [ -r "$np_de
       FEX_X87REDUCEDPRECISION=[01])
         [ "${wine_unix##*/}" = aarch64-unix ] || continue ;;
       MTL_HUD_ENABLED=[01] | DXMT_ENABLE_NVEXT=[01] | DXMT_METALFX_SPATIAL_SWAPCHAIN=[01] | \
-      WINEMSYNC=[01] | NOTPROTON_RETINA=[01] | NOTPROTON_RAW_CONTROLLERS=[01] | NOTPROTON_DISABLE_HIDRAW=[01]) ;;
+      WINEMSYNC=[01] | NOTPROTON_RETINA=[01] | NOTPROTON_RETINA_DPI=[01] | NOTPROTON_RAW_CONTROLLERS=[01] | NOTPROTON_DISABLE_HIDRAW=[01] | \
+      NOTPROTON_GAME_MODE=[01]) ;;
+      DXMT_CONFIG=*\;*)
+        dxmt_added=""
+        old_ifs=$IFS; IFS=";"
+        set -f
+        for clause in $value; do
+          case "$clause" in d3d11.metalSpatialUpscaleFactor=*)
+            case "${clause#*=}" in 1.5 | 1.72 | 2.0 | 3.0) ;; *) continue ;; esac
+            if ! printf '%s' "${DXMT_CONFIG-}" | tr ';' '\n' \
+              | grep -q '^[[:space:]]*d3d11\.metalSpatialUpscaleFactor[[:space:]]*='; then
+              export DXMT_CONFIG="${DXMT_CONFIG:+$DXMT_CONFIG;}$clause"
+              dxmt_added="${dxmt_added:+$dxmt_added;}$clause"
+            fi ;;
+          d3d11.preferredMaxFrameRate=*)
+            case "${clause#*=}" in 30 | 40 | 60 | 120 | 144) ;; *) continue ;; esac
+            if ! printf '%s' "${DXMT_CONFIG-}" | tr ';' '\n' \
+              | grep -q '^[[:space:]]*d3d11\.preferredMaxFrameRate[[:space:]]*='; then
+              export DXMT_CONFIG="${DXMT_CONFIG:+$DXMT_CONFIG;}$clause"
+              dxmt_added="${dxmt_added:+$dxmt_added;}$clause"
+            fi ;; esac
+        done
+        set +f; IFS=$old_ifs
+        if [ -n "$dxmt_added" ]; then
+          np_defaulted="$np_defaulted${np_defaulted:+ }DXMT_CONFIG=$dxmt_added"
+        fi
+        continue ;;
       DXMT_CONFIG=d3d11.metalSpatialUpscaleFactor=*)
         case "${value#*=}" in 1.5 | 1.72 | 2.0 | 3.0) ;; *) continue ;; esac
         if printf '%s' "${DXMT_CONFIG-}" | tr ';' '\n' \
           | grep -q '^[[:space:]]*d3d11\.metalSpatialUpscaleFactor[[:space:]]*='; then
+          continue
+        fi
+        export DXMT_CONFIG="${DXMT_CONFIG:+$DXMT_CONFIG;}$value"
+        np_defaulted="$np_defaulted${np_defaulted:+ }$line"
+        continue ;;
+      DXMT_CONFIG=d3d11.preferredMaxFrameRate=*)
+        case "${value#*d3d11.preferredMaxFrameRate=}" in 30 | 40 | 60 | 120 | 144) ;; *) continue ;; esac
+        if printf '%s' "${DXMT_CONFIG-}" | tr ';' '\n' \
+          | grep -q '^[[:space:]]*d3d11\.preferredMaxFrameRate[[:space:]]*='; then
           continue
         fi
         export DXMT_CONFIG="${DXMT_CONFIG:+$DXMT_CONFIG;}$value"
@@ -1064,6 +1294,7 @@ without_lock_fds() {
   "$@" 8>&- 9>&-
 }
 
+user_dllpath="${WINEDLLPATH:-}"
 # If two WINEDLLPATH directories have the same DLL, Wine uses the one listed first.
 export WINEDLLPATH="$CX_ROOT/lib/wine/x86_64-windows:$wine_unix${WINEDLLPATH:+:$WINEDLLPATH}"
 export PATH="$CX_ROOT/bin:$PATH"
@@ -1296,6 +1527,21 @@ APPLESCRIPT
   np_rebuilt=1
   note_other_build
   refuse_foreign_prefix
+}
+
+# Seeding in 1.1.0 through 1.2.8 left this behind on exFAT.
+refuse_unseeded_prefix() {
+  [ -d "$WINEPREFIX/dosdevices" ] && [ ! -L "$WINEPREFIX/dosdevices" ] || return 0
+  [ ! -e "$WINEPREFIX/dosdevices/c:" ] && [ ! -L "$WINEPREFIX/dosdevices/c:" ] || return 0
+  [ ! -f "$WINEPREFIX/drive_c/windows/system32/ntdll.dll" ] || return 0
+  echo "=== an earlier seed left this prefix without drive C:, rebuild the prefix in NotProton ===" >> "$log" 2>&1 || true
+  case "${wine_unix##*/}" in
+    aarch64-unix) now_arch=aa64 ;;
+    *) now_arch=8664 ;;
+  esac
+  rebuild_prefix "This game needs its prefix rebuilt" "An earlier version of NotProton couldn't finish setting up this game's prefix, so the game can't start.
+
+Do you want to rebuild the prefix for $(running_name "$np_display" "$(tool_name "$now_arch")")? Your save games will be preserved and not lost."
 }
 
 refuse_foreign_prefix() {
@@ -1712,10 +1958,12 @@ winebus_lines() {
   printf '%s\r\n' '[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\WineBus]' "$hidraw_value" ''
 }
 
-# High Resolution doubles LogPixels and turning it off halves it
+# High Resolution doubles LogPixels and turning it off halves it.
+# NOTPROTON_RETINA_DPI=0 leaves it alone, since Wine shrinks the screen for games that are not DPI aware.
 plan_logpixels() {
   dpi_value=""
   new_dpi=""
+  [ "${NOTPROTON_RETINA_DPI-}" != 0 ] || return 0
   dpi_registry=/dev/null
   [ ! -f "$WINEPREFIX/user.reg" ] || dpi_registry="$WINEPREFIX/user.reg"
   read -r retina_was dpi <<EOF
@@ -1831,10 +2079,12 @@ import_prefix_settings() {
     echo "=== could not track the hidden controllers, leaving them as they are ===" >> "$log" 2>&1 || true
   fi
   hidraw_planned=0
-  if plan_disable_hidraw 2>/dev/null; then
+  if [ "$verb" = run ]; then
+    hidraw_value=""
+  elif plan_disable_hidraw 2>/dev/null; then
     hidraw_planned=1
     if [ "$NOTPROTON_DISABLE_HIDRAW" = "1" ] && [ -n "$hidraw_value" ]; then
-      : > "$hidraw_file" 2>/dev/null || hidraw_value=""
+      true > "$hidraw_file" 2>/dev/null || hidraw_value=""
     fi
   else
     hidraw_value=""
@@ -1940,6 +2190,8 @@ abandon_seed() {
     if [ "$seed_building" -eq 1 ]; then
       in_template_env "$seed_scratch" "$WINESERVER" -k >/dev/null 2>&1 || true
       in_template_env "$seed_scratch" "$WINESERVER" -w >/dev/null 2>&1 || exit "$1"
+    else
+      unseed_prefix "$seed_scratch"
     fi
     rm -rf "$seed_scratch" 2>/dev/null || true
   fi
@@ -1965,6 +2217,7 @@ sweep_dead_seeds() {
       stale_users=$(lsof -t +D "$stale_server" 2>&1 || true)
       [ -z "$stale_users" ] || continue
     fi
+    case "$leftover" in */pfx.seeding.*) unseed_prefix "$leftover" ;; esac
     rm -rf "$leftover" 2>/dev/null || true
   done
 }
@@ -2018,7 +2271,26 @@ build_prefix_template() {
   [ -f "$template_dir/pfx/system.reg" ]
 }
 
+# macOS keeps xattrs in a ._name file beside each item on exFAT.
+is_sidecar() {
+  case "${1##*/}" in ._*) [ -f "$1" ] && [ ! -L "$1" ] ;; *) return 1 ;; esac
+}
+
+# exFAT has no hard links.
+place_seed_file() {
+  if ln -h "$1" "$2" 2>/dev/null; then
+    [ ! -L "$2" ] && [ "$1" -ef "$2" ]
+  else
+    mv -n "$1" "$2" && [ ! -e "$1" ] && [ -f "$2" ] && [ ! -L "$2" ]
+  fi
+}
+
+# Undo list for unseed_prefix.
+seed_made_list=.notproton-seeded
+
 install_seed_tree() (
+  made="$seed_scratch/$seed_made_list"
+  : > "$made" || return 1
   set -- ""
   while [ "$#" -gt 0 ]; do
     relative=$1
@@ -2029,13 +2301,15 @@ install_seed_tree() (
     [ -r "$source_dir" ] && [ -x "$source_dir" ] || return 1
     for source in "$source_dir"/* "$source_dir"/.[!.]* "$source_dir"/..?*; do
       [ -e "$source" ] || [ -L "$source" ] || continue
+      ! is_sidecar "$source" || continue
       name=${source##*/}
       if [ -z "$relative" ]; then
-        case "$name" in system.reg|.update-timestamp) continue ;; esac
+        case "$name" in system.reg|.update-timestamp|"$seed_made_list") continue ;; esac
       fi
       target="$target_dir/$name"
       if [ -d "$source" ] && [ ! -L "$source" ]; then
         if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+          printf '%s\n' "$relative/$name" >> "$made" || return 1
           mkdir "$target" || return 1
         fi
         [ -d "$target" ] && [ ! -L "$target" ] || return 1
@@ -2047,23 +2321,45 @@ install_seed_tree() (
         [ -L "$source" ] && [ -L "$target" ] \
           && [ "$(readlink "$source")" = "$(readlink "$target")" ] || return 1
       elif [ -L "$source" ]; then
+        printf '%s\n' "$relative/$name" >> "$made" || return 1
         ln -sh "$(readlink "$source")" "$target" || return 1
         [ -L "$target" ] && [ "$(readlink "$source")" = "$(readlink "$target")" ] || return 1
       elif [ -f "$source" ]; then
-        ln -h "$source" "$target" || return 1
-        [ ! -L "$target" ] && [ "$source" -ef "$target" ] || return 1
+        printf '%s\n' "$relative/$name" >> "$made" || return 1
+        place_seed_file "$source" "$target" || return 1
       else
         return 1
       fi
     done
   done
-  ln -h "$seed_scratch/system.reg" "$WINEPREFIX/system.reg" \
-    && [ ! -L "$WINEPREFIX/system.reg" ] \
-    && [ "$seed_scratch/system.reg" -ef "$WINEPREFIX/system.reg" ] || return 1
+  printf '%s\n' /system.reg /.update-timestamp >> "$made" || return 1
+  place_seed_file "$seed_scratch/system.reg" "$WINEPREFIX/system.reg" || return 1
+  rm -f "$made"
   if [ -f "$seed_scratch/.update-timestamp" ]; then
-    ln -h "$seed_scratch/.update-timestamp" "$WINEPREFIX/.update-timestamp" || return 1
+    place_seed_file "$seed_scratch/.update-timestamp" "$WINEPREFIX/.update-timestamp" || return 1
   fi
 )
+
+unseed_prefix() {
+  made="$1/$seed_made_list"
+  [ -f "$made" ] && [ ! -L "$made" ] || return 0
+  if [ -f "$WINEPREFIX/system.reg" ]; then
+    rm -f "$made"
+    return 0
+  fi
+  tail -r "$made" | while IFS= read -r path; do
+    case "$path" in /*) ;; *) continue ;; esac
+    target="$WINEPREFIX$path"
+    if [ -d "$target" ] && [ ! -L "$target" ]; then
+      for sidecar in "$target"/._*; do ! is_sidecar "$sidecar" || rm -f "$sidecar"; done
+      rmdir "$target" 2>/dev/null || true
+    else
+      rm -f "$target" 2>/dev/null || true
+    fi
+  done
+  rm -f "$made"
+  echo "=== took the unfinished template seed back out of the prefix ===" >> "$log" 2>&1 || true
+}
 
 copy_template_into_prefix() {
   seed_scratch="$STEAM_COMPAT_DATA_PATH/pfx.seeding.$$"
@@ -2082,6 +2378,7 @@ copy_template_into_prefix() {
   if [ "$copied" -eq 0 ] && prefix_is_bare && install_seed_tree; then
     echo "=== $how ===" >> "$log" 2>&1 || true
   else
+    unseed_prefix "$seed_scratch"
     echo "=== could not seed from the template, wine builds this prefix itself ===" \
       >> "$log" 2>&1 || true
   fi
@@ -2099,6 +2396,7 @@ prefix_is_bare() (
       && [ -r "$directory" ] && [ -x "$directory" ] || return 1
     for node in "$directory"/* "$directory"/.[!.]* "$directory"/..?*; do
       [ -e "$node" ] || [ -L "$node" ] || continue
+      ! is_sidecar "$node" || continue
       part="$relative/${node##*/}"
       if [ -L "$node" ]; then
         if [ "$part" = /dosdevices/s: ] && [ "$(readlink "$node")" = "$(game_drive_record)" ]; then
@@ -2212,6 +2510,23 @@ prepare_prefix_directory() {
   fi
   for interrupted in "$STEAM_COMPAT_DATA_PATH"/pfx.replaced.*; do
     [ -e "$interrupted" ] || [ -L "$interrupted" ] || continue
+    if [ -d "$interrupted" ] && [ ! -L "$interrupted" ] && [ ! -L "$WINEPREFIX" ]; then
+      rmdir "$WINEPREFIX" 2>/dev/null || true
+      if [ ! -e "$WINEPREFIX" ] && mv "$interrupted" "$WINEPREFIX"; then
+        echo "=== restored the prefix an interrupted rebuild left at $interrupted ===" >> "$log" 2>&1 || true
+        continue
+      fi
+      if [ -f "$WINEPREFIX/user.reg" ]; then
+        kept_base="$STEAM_COMPAT_DATA_PATH/pfx.previous-$(date +%Y%m%d-%H%M%S)"
+        kept=$kept_base
+        n=2
+        while [ -e "$kept" ] || [ -L "$kept" ]; do kept="$kept_base-$n"; n=$((n + 1)); done
+        if mv "$interrupted" "$kept"; then
+          echo "=== kept the prefix an interrupted rebuild left at $interrupted as $kept ===" >> "$log" 2>&1 || true
+          continue
+        fi
+      fi
+    fi
     echo "=== interrupted prefix replacement needs recovery: $interrupted ===" >> "$log" 2>&1 || true
     show_alert "Prefix recovery required" "An interrupted prefix replacement may hold saved games. Do not delete this prefix. Check its notproton-run.log for the recovery folder."
     exit 1
@@ -2243,6 +2558,118 @@ unmap_game_drive() {
   rm -f "$STEAM_COMPAT_DATA_PATH/notproton-game-drive" 2>/dev/null || true
   echo "=== removed drive S:, the game is not in a Steam library ===" >> "$log" 2>&1 || true
   restart_for_drive
+}
+
+np_disk_info() {
+  /usr/sbin/diskutil info -plist "$1" 2>/dev/null
+}
+
+np_disk_value() {
+  printf '%s' "$1" | /usr/bin/plutil -extract "$2" raw -o - - 2>/dev/null
+}
+
+np_external_disk() {
+  [ -d "$1" ] && [ ! -L "$1" ] || return 1
+  np_disk=$(np_disk_info "$1") || return 1
+  [ "$(np_disk_value "$np_disk" MountPoint)" = "$1" ] || return 1
+  [ "$(np_disk_value "$np_disk" Internal)" = false ] || return 1
+  [ "$(np_disk_value "$np_disk" RemovableMedia)" = false ] || return 1
+  [ "$(np_disk_value "$np_disk" BusProtocol)" != "Disk Image" ] || return 1
+  np_disk_uuid=$(np_disk_value "$np_disk" VolumeUUID) || return 1
+  case "$np_disk_uuid" in (''|*[!0-9A-Fa-f-]*) return 1 ;; esac
+  printf '%s\n' "$np_disk_uuid"
+}
+
+np_volume_paths() {
+  for np_vol in /Volumes/*; do
+    [ -d "$np_vol" ] && printf '%s\n' "$np_vol"
+  done
+}
+
+# Assigns drive letters to external hdds/ssds to make picky game launchers happy
+map_external_drives() {
+  case "$app_id" in (''|*[!0-9]*) return 0 ;; esac
+  [ "${#app_id}" -le 10 ] && [ "$app_id" -ge 2147483648 ] || return 0
+  dosdev="$WINEPREFIX/dosdevices"
+  [ -d "$dosdev" ] && [ ! -L "$dosdev" ] || return 0
+  record="$STEAM_COMPAT_DATA_PATH/notproton-drive-letters"
+  [ ! -L "$record" ] || return 0
+  tab=$(printf '\t')
+  kept=$(grep -E "^[0-9A-Fa-f-]+${tab}[e-y]${tab}/" "$record" 2>/dev/null || true)
+  present=""
+  if [ "${NOTPROTON_EXTERNAL_DRIVES:-1}" != 0 ]; then
+    while IFS= read -r np_vol; do
+      [ -n "$np_vol" ] || continue
+      np_uuid=$(np_external_disk "$np_vol") || continue
+      present="$present$np_uuid$tab$np_vol
+"
+    done <<NP_VOLUMES
+$(np_volume_paths)
+NP_VOLUMES
+  fi
+
+  changed=0
+  fresh=""
+  while IFS="$tab" read -r np_uuid np_letter np_path; do
+    [ -n "$np_uuid" ] || continue
+    np_link="$dosdev/$np_letter:"
+    np_now=$(printf '%s' "$present" | awk -F'\t' -v u="$np_uuid" '$1 == u { print $2; exit }')
+    np_ours=0
+    [ -L "$np_link" ] && [ "$(readlink "$np_link")" = "$np_path" ] && np_ours=1
+    if [ -z "$np_now" ]; then
+      if [ "$np_ours" = 1 ] && rm -f "$np_link"; then
+        changed=1
+        echo "=== removed drive $np_letter:, $np_path is not connected ===" >> "$log" 2>&1 || true
+      fi
+    elif [ "$np_ours" = 1 ] && [ "$np_now" = "$np_path" ]; then
+      :
+    elif [ "$np_ours" = 0 ] && { [ -L "$np_link" ] || [ -e "$np_link" ]; }; then
+      echo "=== drive $np_letter: is not ours, left in place for $np_now ===" >> "$log" 2>&1 || true
+    else
+      rm -f "$np_link"
+      if ln -s "$np_now" "$np_link" 2>> "$log"; then
+        np_path=$np_now
+        changed=1
+        echo "=== mapped drive $np_letter: to $np_now ===" >> "$log" 2>&1 || true
+      fi
+    fi
+    fresh="$fresh$np_uuid$tab$np_letter$tab$np_path
+"
+  done <<NP_KEPT
+$kept
+NP_KEPT
+
+  while IFS="$tab" read -r np_uuid np_vol; do
+    [ -n "$np_uuid" ] || continue
+    printf '%s' "$fresh" | grep -q "^$np_uuid$tab" && continue
+    np_letter=""
+    for np_try in e f g h i j k l m n o p q r t u v w x y; do
+      printf '%s' "$fresh" | grep -q "^[^$tab]*$tab$np_try$tab" && continue
+      if [ -L "$dosdev/$np_try:" ] || [ -e "$dosdev/$np_try:" ]; then continue; fi
+      np_letter=$np_try
+      break
+    done
+    if [ -z "$np_letter" ]; then
+      echo "=== no drive letter left for $np_vol ===" >> "$log" 2>&1 || true
+      continue
+    fi
+    ln -s "$np_vol" "$dosdev/$np_letter:" 2>> "$log" || continue
+    changed=1
+    echo "=== mapped drive $np_letter: to $np_vol ===" >> "$log" 2>&1 || true
+    fresh="$fresh$np_uuid$tab$np_letter$tab$np_vol
+"
+  done <<NP_PRESENT
+$present
+NP_PRESENT
+
+  np_was=$kept
+  [ -z "$kept" ] || np_was="$kept
+"
+  if [ "$fresh" != "$np_was" ]; then
+    { printf '%s' "$fresh" > "$record.new" && mv -f "$record.new" "$record"; } 2>/dev/null \
+      || rm -f "$record.new" 2>/dev/null || true
+  fi
+  [ "$changed" = 0 ] || restart_for_drive
 }
 
 # Like Proton, the game's Steam library gets drive S: so the game does not run from Z:.
@@ -2354,8 +2781,9 @@ if [ -n "$STEAM_COMPAT_DATA_PATH" ]; then
   note_other_build
   stage_step="prefix arch check"
   refuse_foreign_prefix
+  refuse_unseeded_prefix
   claim_prefix
-  note_variant_switch
+  [ "$verb" = run ] || note_variant_switch
   stage_step="prefix switch check"
   offer_switch_rebuild
   echo "sync: WINEMSYNC=$WINEMSYNC from $msync_from" >> "$log" 2>&1 || true
@@ -2376,6 +2804,7 @@ if [ -n "$STEAM_COMPAT_DATA_PATH" ]; then
   [ "$verb" != waitforexitandrun ] || echo "video: RetinaMode=${NOTPROTON_RETINA:-0}" >> "$log" 2>&1 || true
   stage_step="game drive"
   map_game_drive
+  map_external_drives
   stage_step="prefix settings"
   import_prefix_settings
   stage_step="fonts"
@@ -2385,6 +2814,7 @@ if [ -n "$STEAM_COMPAT_DATA_PATH" ]; then
   # A prefix that Wine built just now only has dosdevices from this point on.
   stage_step="game drive"
   map_game_drive
+  map_external_drives
 fi
 
 bridge_src="$np_support/bridge"
@@ -2577,7 +3007,6 @@ fi
 
 export WINEDEBUG="${WINEDEBUG:-err+all,fixme-all}"
 exec 8>&-
-trap - EXIT
 printf 'launch_args=%s\n' "$launch_args" >> "$log" 2>&1 || true
 printf '=== launching (%s): %s %s ===\n' "$verb" "$WINELOADER" "$*" >> "$log" 2>&1 || true
 
@@ -2591,6 +3020,7 @@ esac
 shim_exe="C:\\Program Files (x86)\\Steam\\steam.exe"
 
 if [ "$foreground" = 0 ]; then
+  trap - EXIT
   status=0  # set -e would exit before the status is read
   case "$verb" in
     # runinprefix is the one verb the Linux client keeps on the raw loader.
@@ -2608,6 +3038,7 @@ if [ "$foreground" = 0 ]; then
   exit $status
 fi
 
+stage_step="launcher bundle"
 # Fixes CrossOver window focus issues
 steam_root="$(dirname "$(dirname "$(dirname "$STEAM_COMPAT_DATA_PATH")")")"
 manifest="$steam_root/steamapps/appmanifest_$app_id.acf"
@@ -2620,11 +3051,7 @@ if [ -z "$game_name" ] && [ -f "$manifest" ]; then
 fi
 [ -z "$game_name" ] && game_name=$(basename "$STEAM_COMPAT_INSTALL_PATH")
 [ -z "$game_name" ] && game_name="Steam Game"
-# shellcheck disable=SC1003 # the pair deletes a literal backslash, not a quote
-bundle_name=$(printf '%s' "$game_name" | tr -d '/:"`$\\')
-bundle_name=${bundle_name#"${bundle_name%%[!.]*}"}
-[ -n "$bundle_name" ] || bundle_name="Steam Game"
-game_name_xml=$(printf '%s' "$game_name" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')
+np_game_names
 loader_root="$HOME/Library/Application Support/notproton/launchers/$app_id"
 mkdir -p "$loader_root"
 loader_app="$loader_root/$bundle_name.app"
@@ -2643,57 +3070,72 @@ if resolve_icon && cp -f "$icon_cache" "$loader_res/game.icns"; then
 fi
 [ -n "$icon_arg" ] || echo "no icon resolved, launching without one" >> "$log" 2>&1 || true
 
+game_runner=""
+display_name_xml=$game_name_xml
+localized_arg=""
 uielement_arg=""
-if [ "${NOTPROTON_HIDE_LAUNCHER_TILE:-0}" = "1" ]; then
+if [ -z "$user_dllpath" ]; then
+  game_runner="$loader_root/runner"
+  game_app="$game_runner/lib/wine/${wine_unix##*/}/wine.app"
+  # Begone, unwanted Wine processes! Stay out of my dock!
+  uielement_arg="  <key>LSUIElement</key><true/>"
+  # Trickery so that the running application (as shown in the dock) is shown with the game's name
+  display_name_xml=wine
+  localized_arg="  <key>LSHasLocalizedDisplayName</key><true/>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>"
+elif [ "${NOTPROTON_HIDE_LAUNCHER_TILE:-0}" = "1" ]; then
   uielement_arg="  <key>LSUIElement</key><true/>"
   echo "launcher tile hidden by NOTPROTON_HIDE_LAUNCHER_TILE" >> "$log" 2>&1 || true
 fi
-cat > "$loader_contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleName</key><string>$game_name_xml</string>
-  <key>CFBundleDisplayName</key><string>$game_name_xml</string>
-  <key>CFBundleIdentifier</key><string>com.notproton.launcher.$app_id</string>
-  <key>CFBundleExecutable</key><string>launcher</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
-  <key>NSHighResolutionCapable</key><true/>
-  <key>NSPrincipalClass</key><string>NSApplication</string>
-  <key>NSMicrophoneUsageDescription</key><string>This game would like to access your microphone.</string>
-  <key>NSCameraUsageDescription</key><string>This game would like to access your camera.</string>
-  <key>NSLocalNetworkUsageDescription</key><string>This game would like to access devices on your local network.</string>
-$uielement_arg
-$icon_arg
-</dict>
-</plist>
-PLIST
-
-# Invokes macOS Game Mode
-(
-  set --
-  for f in "$wine_unix"/*; do
-    [ -e "$f" ] || continue
-    base=${f##*/}
-    case "$base" in
-      wine|wine.app) continue ;;
-    esac
-    set -- "$@" "$f"
+if [ -n "$localized_arg" ]; then
+  game_name_strings=$(printf '%s' "$game_name" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+  for lproj in en Base; do
+    mkdir -p "$loader_res/$lproj.lproj"
+    printf '"CFBundleDisplayName" = "%s";\n' "$game_name_strings" > "$loader_res/$lproj.lproj/InfoPlist.strings"
   done
-  [ "$#" -eq 0 ] || ln -sfn "$@" "$loader_macos/"
-)
-ln "$WINELOADER" "$loader_macos/wine" 2>/dev/null || cp "$WINELOADER" "$loader_macos/wine"
-if [ -x "$loader_macos/wine" ]; then
-  WINELOADER="$loader_app/Contents/MacOS/wine"
-  echo "loader staged in bundle for game mode" >> "$log" 2>&1 || true
+fi
+steam_url="steam://rungameid/$app_id"
+if shortcut_game_id "$SteamGameId"; then steam_url="steam://rungameid/$SteamGameId"; fi
+if [ -n "$game_runner" ]; then
+  runner_games_arg=$games_arg
+  if np_game_mode_by_key; then runner_games_arg="  <key>LSSupportsGameMode</key><true/>"; fi
+  runner_plist="$loader_work/runner.plist"
+  bundle_plist "$display_name_xml" "com.notproton.launcher.$app_id" wine \
+    "$runner_games_arg
+$uielement_arg
+$localized_arg" > "$runner_plist"
+  np_tile "$loader_contents" "$app_id" "$steam_url"
 else
-  echo "loader staging failed, game mode unavailable" >> "$log" 2>&1 || true
+  bundle_plist "$display_name_xml" "com.notproton.launcher.$app_id" launcher \
+    "$games_arg
+$uielement_arg" > "$loader_contents/Info.plist"
 fi
 
-cat > "$loader_macos/launcher" <<LAUNCHER
+# Invokes macOS Game Mode
+if [ -z "$game_runner" ]; then
+  (
+    set --
+    for f in "$wine_unix"/*; do
+      [ -e "$f" ] || continue
+      base=${f##*/}
+      case "$base" in
+        wine|wine.app) continue ;;
+      esac
+      set -- "$@" "$f"
+    done
+    [ "$#" -eq 0 ] || ln -sfn "$@" "$loader_macos/"
+  )
+  ln "$WINELOADER" "$loader_macos/wine" 2>/dev/null || cp "$WINELOADER" "$loader_macos/wine"
+  if [ -x "$loader_macos/wine" ]; then
+    WINELOADER="$loader_app/Contents/MacOS/wine"
+    echo "loader staged in bundle for game mode" >> "$log" 2>&1 || true
+  else
+    echo "loader staging failed, game mode unavailable" >> "$log" 2>&1 || true
+  fi
+
+  cat > "$loader_macos/launcher" <<LAUNCHER
 #!/bin/sh
+$(np_handoff "$steam_url")
 export WINELOADER="$WINELOADER"
 wine_log="$loader_root/notproton-wine.log"
 exec > "\$wine_log" 2>&1
@@ -2712,7 +3154,8 @@ fi
 [ -n "\$NOTPROTON_GAME_CWD" ] && cd "\$NOTPROTON_GAME_CWD"
 exec "$WINELOADER" "\$@"
 LAUNCHER
-chmod +x "$loader_macos/launcher"
+  chmod +x "$loader_macos/launcher"
+fi
 
 bundle_listing() {
   (cd "$1" && find . | LC_ALL=C sort | while IFS= read -r p; do
@@ -2785,7 +3228,72 @@ install_bundle() (
   fi
   rm -rf "$loader_work" || true
 )
-install_bundle
+runner_stamp() {
+  if [ -d "$wine_unix/wine.app" ]; then
+    set -- "$wine_unix/wine.app/Contents" "$wine_unix/wine.app/Contents/MacOS" \
+      "$wine_unix/wine.app/Contents/MacOS/wine"
+  else
+    set -- "$wine_unix/wine" "$wine_unix/ntdll.so"
+  fi
+  stat -f '%N %i %Fm' "$CX_ROOT/lib/wine" "$CX_ROOT/lib/wine"/* "$@"
+}
+install_game_runner() (
+  exec 7>> "$loader_root/.lock"
+  /usr/bin/lockf -s -t 30 7 || exit 1
+  stamp=$(runner_stamp) || exit 1
+  if [ "$(cat "$game_runner/.stamp" 2>/dev/null)" != "$stamp" ]; then
+    clone="$loader_work/runner"
+    mkdir -p "$clone/lib" || exit 1
+    for f in "$CX_ROOT"/*; do
+      [ "${f##*/}" = lib ] || ln -s "$f" "$clone/${f##*/}" || exit 1
+    done
+    for f in "$CX_ROOT/lib"/*; do
+      [ "${f##*/}" = wine ] || ln -s "$f" "$clone/lib/${f##*/}" || exit 1
+    done
+    cp -cR "$CX_ROOT/lib/wine" "$clone/lib/wine" || exit 1
+    clone_app="$clone/lib/wine/${wine_unix##*/}/wine.app"
+    if [ ! -d "$clone_app" ]; then
+      mkdir -p "$clone_app/Contents/MacOS" || exit 1
+      cp -c "$wine_unix/wine" "$clone_app/Contents/MacOS/wine" || exit 1
+      # CrossOver 26's wine only looks for ntdll.so right next to itself
+      for f in "${clone_app%/*}"/*; do
+        case "${f##*/}" in wine|wine.app) continue ;; esac
+        ln -s "../../../${f##*/}" "$clone_app/Contents/MacOS/${f##*/}" || exit 1
+      done
+    fi
+    rm -rf "$clone_app/Contents/_CodeSignature" || exit 1
+    if [ -d "$clone/lib/wine/aarch64-windows" ]; then
+      cp -c "$clone/lib/wine/x86_64-windows/lsteamclient.dll" "$clone/lib/wine/aarch64-windows/" || exit 1
+    fi
+    printf '%s\n' "$stamp" > "$clone/.stamp" || exit 1
+    rm -rf "$game_runner" && mv "$clone" "$game_runner" || exit 1
+    /usr/bin/tmutil addexclusion "$game_runner" >> "$log" 2>&1 || true
+    echo "cloned $CX_ROOT for this game" >> "$log" 2>&1 || true
+  fi
+  contents="$game_app/Contents"
+  if cmp -s "$runner_plist" "$contents/Info.plist" &&
+     [ "$(bundle_listing "$loader_res")" = "$(bundle_listing "$contents/Resources")" ]; then
+    echo "game's wine.app already up to date" >> "$log" 2>&1 || true
+  else
+    rm -rf "$contents/Resources" || exit 1
+    cp -R "$loader_res" "$contents/Resources" || exit 1
+    cp "$runner_plist" "$contents/Info.plist" || exit 1
+    echo "game's wine.app updated" >> "$log" 2>&1 || true
+  fi
+  for b in "$loader_root"/*.app "$loader_root"/.[!.]*.app; do
+    if [ "$b" != "$loader_app" ] && { [ -e "$b" ] || [ -L "$b" ]; }; then rm -rf "$b" || true; fi
+  done
+)
+if [ -z "$game_runner" ]; then
+  install_bundle
+  rm -rf "$loader_root/runner" 2>> "$log" || true
+elif install_game_runner; then
+  install_bundle || { echo "game tile not installed" >> "$log" 2>&1 || true; rm -rf "$loader_work"; }
+else
+  rm -rf "$loader_work"
+  show_alert "Couldn't start the game" "NotProton ran into an error. Please check the notproton-run.log in this game's prefix for details."
+  exit 1
+fi
 
 kill_wine_prefix() {
   "$WINESERVER" -k >> "$log" 2>&1 || true
@@ -2821,12 +3329,13 @@ np_env_reserved() {
   case "$1" in
     (DYLD_* | PATH | HOME | CX_ROOT | CX_HOME | CX_APPLEGPTK_LIBD3DSHARED_PATH | STEAM_COMPAT_* | \
      STEAM_DYLD_INSERT_LIBRARIES | WINEPREFIX | WINELOADER | WINESERVER | WINEDLLPATH | \
-     WINEDLLOVERRIDES | WINEMSYNC | NOTPROTON_*)
+     WINEDLLOVERRIDES | WINEMSYNC | NOTPROTON_* | UID | EUID | PPID | SHELLOPTS | BASHOPTS)
       return 0 ;;
   esac
   return 1
 }
 
+stage_step="plugins"
 np_feat_dir="$np_support/plugins"
 np_feat_log() {
   echo "=== $* ===" >> "$log" 2>&1 || true
@@ -2997,24 +3506,12 @@ if [ -n "$STEAM_DYLD_INSERT_LIBRARIES" ]; then
 else
   echo "=== client staged no overlay renderer, overlay disabled ===" >> "$log" 2>&1 || true
 fi
-set -- --args "$shim_exe" "$@"
-# Prepended first so they end up last among the --env args since open keeps the last of a repeated name.
-while IFS= read -r np_feat_env; do
-  [ -n "$np_feat_env" ] && set -- --env "$np_feat_env" "$@"
-done <<NP_FEAT_ENVS
-$np_feat_envs
-NP_FEAT_ENVS
-for name in $(env | LC_ALL=C sed -nE 's/^(CX_APPLEGPTK_LIBD3DSHARED_PATH|Steam[A-Za-z0-9]*|(CX_GRAPHICS|D3DM_|DXMT_|DXVK_|FEX_|MTL_|ROSETTA_)[A-Z0-9_]*)=.*/\1/p'); do
-  eval "value=\$$name"
-  # shellcheck disable=SC2154 # eval assigns value on the line above
-  set -- --env "$name=$value" "$@"
-done
-
 # Anything this script does not know by name. A launch option NOTPROTON_ENV_FOO=bar gives
 # the game FOO=bar, which is the only per-game way to set one, and Wine and the graphics
 # layers take far more than the prefixes above.
 np_env_passed=$(env | LC_ALL=C sed -nE 's/^NOTPROTON_ENV_([A-Za-z_][A-Za-z0-9_]*)=.*/\1/p' \
   | LC_ALL=C sort)
+np_env_names=""
 for name in $np_env_passed; do
   # A row hidden under this tool can't be switched off, so its value stays out too.
   if np_conf_has "$np_conf_feat_table" "NOTPROTON_ENV_$name" && ! np_feat_for_tool "NOTPROTON_ENV_$name"; then
@@ -3026,38 +3523,119 @@ for name in $np_env_passed; do
       >> "$log" 2>&1 || true
     continue
   fi
-  eval "value=\$NOTPROTON_ENV_$name"
-  set -- --env "$name=$value" "$@"
+  np_env_names="$np_env_names $name"
   echo "=== NOTPROTON_ENV_$name sets $name ===" >> "$log" 2>&1 || true
 done
-set -- \
-  --env CX_ROOT="$CX_ROOT" \
-  --env CX_HOME="$CX_HOME" \
-  --env WINESERVER="$WINESERVER" \
-  --env WINEDLLPATH="$WINEDLLPATH" \
-  --env WINEDLLOVERRIDES="$WINEDLLOVERRIDES" \
-  --env WINEMSYNC="$WINEMSYNC" \
-  --env WINEPREFIX="$WINEPREFIX" \
-  --env WINEDEBUG="$WINEDEBUG" \
-  --env PATH="$PATH" \
-  --env STEAM_COMPAT_DATA_PATH="$STEAM_COMPAT_DATA_PATH" \
-  --env STEAM_COMPAT_INSTALL_PATH="$STEAM_COMPAT_INSTALL_PATH" \
-  --env STEAM_COMPAT_CLIENT_INSTALL_PATH="$STEAM_COMPAT_CLIENT_INSTALL_PATH" \
-  --env STEAM_COMPAT_APP_ID="$STEAM_COMPAT_APP_ID" \
-  --env STEAM_DYLD_INSERT_LIBRARIES="$STEAM_DYLD_INSERT_LIBRARIES" \
-  --env NOTPROTON_FEATURE_DYLIBS="$np_feat_dylibs" \
-  --env NOTPROTON_GAME_CWD="$game_cwd" "$@"
-lsregister="/System/Library/Frameworks/CoreServices.framework/Versions/A"
-lsregister="$lsregister/Frameworks/LaunchServices.framework/Support/lsregister"
-registered="$loader_root/.launchservices-registered"
-if [ ! -f "$registered" ] || [ "$loader_app/Contents/Info.plist" -nt "$registered" ]; then
-  if [ -x "$lsregister" ] && "$lsregister" -f "$loader_app" >> "$log" 2>&1; then
-    touch "$registered" 2>/dev/null || true
+for launched_app in "$loader_app" ${game_runner:+"$game_app"}; do
+  registered="$loader_root/.launchservices-registered"
+  [ "$launched_app" = "$loader_app" ] || registered="$game_runner/.launchservices-registered"
+  if [ ! -f "$registered" ] || [ "$launched_app/Contents/Info.plist" -nt "$registered" ]; then
+    if [ -x "$lsregister" ] && "$lsregister" -f "$launched_app" >> "$log" 2>&1; then
+      touch "$registered" 2>/dev/null || true
+    fi
+  fi
+done
+game_mode_app=${game_runner:+$game_app}
+game_mode_app=${game_mode_app:-$loader_app}
+game_mode_off="$loader_root/.game-mode-off"
+if [ "${NOTPROTON_GAME_MODE-}" = 0 ]; then
+  if np_game_mode "$game_mode_app" off >> "$log" 2>&1; then
+    grep -qxF "$game_mode_app" "$game_mode_off" 2> /dev/null || printf '%s\n' "$game_mode_app" >> "$game_mode_off"
+    echo "game mode turned off by NOTPROTON_GAME_MODE" >> "$log" 2>&1 || true
+  else
+    echo "game mode could not be turned off" >> "$log" 2>&1 || true
+  fi
+elif [ -s "$game_mode_off" ]; then
+  game_mode_kept=""
+  while IFS= read -r b; do
+    [ -n "$b" ] || continue
+    if [ ! -d "$b" ]; then
+      game_mode_kept="$game_mode_kept$b
+"
+    elif np_game_mode "$b" on >> "$log" 2>&1; then
+      echo "game mode turned back on" >> "$log" 2>&1 || true
+    else
+      echo "game mode could not be turned back on" >> "$log" 2>&1 || true
+      game_mode_kept="$game_mode_kept$b
+"
+    fi
+  done < "$game_mode_off"
+  if [ -n "$game_mode_kept" ]; then
+    printf '%s' "$game_mode_kept" > "$game_mode_off"
+  else
+    rm -f "$game_mode_off"
   fi
 fi
-np_started=$(date +%s)
-np_terminated=0
-open -n -W -a "$loader_app" "$@" >> "$log" 2>&1 &
+trap - EXIT
+if [ -n "$game_runner" ]; then
+  shim="$HOME/Library/Application Support/notproton/overlay-shim.dylib"
+  inserts="$STEAM_DYLD_INSERT_LIBRARIES"
+  if [ -n "$STEAM_DYLD_INSERT_LIBRARIES" ] && [ -f "$shim" ]; then
+    export NOTPROTON_OVERLAY_SHIM="$shim"
+    inserts="$shim:$inserts"
+  fi
+  # FEX's wine ignores DYLD_INSERT_LIBRARIES, lsteamclient loads the overlay there
+  if [ "${wine_unix##*/}" = x86_64-unix ]; then
+    [ -z "$np_feat_dylibs" ] || inserts="${inserts:+$inserts:}$np_feat_dylibs"
+  else
+    inserts=""
+    [ -z "$np_feat_dylibs" ] || np_feat_log "plugin dylibs are not loaded, FEX's wine drops DYLD_INSERT_LIBRARIES: $np_feat_dylibs"
+  fi
+  np_started=$(date +%s)
+  np_terminated=0
+  (unset WINEDLLPATH WINELOADER; [ -z "$inserts" ] || export DYLD_INSERT_LIBRARIES="$inserts"
+   set -- "$game_app/Contents/MacOS/wine" "$shim_exe" "$@"
+   while IFS= read -r np_feat_pair; do
+     [ -z "$np_feat_pair" ] || set -- "$np_feat_pair" "$@"
+   done <<NP_FEAT_PAIRS
+$np_feat_envs
+NP_FEAT_PAIRS
+   for name in $np_env_names; do
+     eval "value=\$NOTPROTON_ENV_$name"
+     set -- "$name=$value" "$@"
+   done
+   # Can't use env here, it drops DYLD_INSERT_LIBRARIES
+   while [ "${1#/}" = "$1" ]; do export "${1?}"; shift; done
+   exec "$@") \
+    > "$loader_root/notproton-wine.log" 2>&1 &
+else
+  set -- --args "$shim_exe" "$@"
+  # Prepended first so they end up last among the --env args since open keeps the last of a repeated name.
+  while IFS= read -r np_feat_env; do
+    [ -n "$np_feat_env" ] && set -- --env "$np_feat_env" "$@"
+  done <<NP_FEAT_ENVS
+$np_feat_envs
+NP_FEAT_ENVS
+  for name in $np_env_names; do
+    eval "value=\$NOTPROTON_ENV_$name"
+    set -- --env "$name=$value" "$@"
+  done
+  for name in $(env | LC_ALL=C sed -nE 's/^(CX_APPLEGPTK_LIBD3DSHARED_PATH|Steam[A-Za-z0-9]*|(CX_GRAPHICS|D3DM_|DXMT_|DXVK_|FEX_|MTL_|ROSETTA_)[A-Z0-9_]*)=.*/\1/p'); do
+    eval "value=\$$name"
+    # shellcheck disable=SC2154 # eval assigns value on the line above
+    set -- --env "$name=$value" "$@"
+  done
+  set -- \
+    --env CX_ROOT="$CX_ROOT" \
+    --env CX_HOME="$CX_HOME" \
+    --env WINESERVER="$WINESERVER" \
+    --env WINEDLLPATH="$WINEDLLPATH" \
+    --env WINEDLLOVERRIDES="$WINEDLLOVERRIDES" \
+    --env WINEMSYNC="$WINEMSYNC" \
+    --env WINEPREFIX="$WINEPREFIX" \
+    --env WINEDEBUG="$WINEDEBUG" \
+    --env PATH="$PATH" \
+    --env STEAM_COMPAT_DATA_PATH="$STEAM_COMPAT_DATA_PATH" \
+    --env STEAM_COMPAT_INSTALL_PATH="$STEAM_COMPAT_INSTALL_PATH" \
+    --env STEAM_COMPAT_CLIENT_INSTALL_PATH="$STEAM_COMPAT_CLIENT_INSTALL_PATH" \
+    --env STEAM_COMPAT_APP_ID="$STEAM_COMPAT_APP_ID" \
+    --env STEAM_DYLD_INSERT_LIBRARIES="$STEAM_DYLD_INSERT_LIBRARIES" \
+    --env NOTPROTON_FEATURE_DYLIBS="$np_feat_dylibs" \
+    --env NOTPROTON_GAME_CWD="$game_cwd" "$@"
+  np_started=$(date +%s)
+  np_terminated=0
+  open -n -W -a "$loader_app" "$@" >> "$log" 2>&1 &
+fi
 open_pid=$!
 /usr/bin/caffeinate -d -i -w "$open_pid" >> "$log" 2>&1 &
 status=0
